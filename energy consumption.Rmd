@@ -1,0 +1,1068 @@
+
+***test DL***
+*Kerbouche Rahima 
+*Groupe 02
+
+
+##Project overview and objectives: 
+
+Wind and solar energy are newer options that Europe is beginning to adopt, but the continent already faces challenges in predicting energy consumption. Energy usage across Europe fluctuates by country, season, and even within a single day, which complicates the forecasting process. Conventional techniques struggle with these complex patterns. Machine learning, in particular deep learning, can autonomously improve forecasts with the abundant data present, streamlining energy management systems.
+
+
+#load libraries needed:
+```{r}
+library(reticulate)
+library(tensorflow)
+library(keras3)
+library(tidyverse)
+```
+
+###Q1: Read the provided dataset:
+
+```{r}
+austria  <- read_csv("D:\\s2 4 eme\\DL\\energy_consumption.csv")
+```
+
+```{r}
+austria 
+```
+#hourly consumption of austria.
+
+#data exploration :
+
+```{r}
+summary(austria)
+```
+
+
+###Q2: Plot the full serie
+
+```{r}
+
+tibble(t = 1:nrow(austria ),
+       y = austria$AT_load_actual_entsoe_transparency) %>% 
+  ggplot(aes(x = t, y = y)) +
+  geom_line() + 
+  theme_bw()
+```
+_insight about the data:
+
+*seasonality 
+*no trends 
+*few significant outlires
+
+###Q3: Plot some parts of the serie
+
+#first week :
+
+```{r}
+tibble(t = 1:168,
+       y = austria$AT_load_actual_entsoe_transparency[t = 1:168]) %>% 
+  ggplot(aes(x = t, y = y)) +
+  geom_line() + 
+  theme_bw()
+```
+#first day :
+
+```{r}
+tibble(t = 1:24,
+       y = austria$AT_load_actual_entsoe_transparency[t = 1:24]) %>% 
+  ggplot(aes(x = t, y = y)) +
+  geom_line() + 
+  theme_bw()
+```
+*clear trends and no seasonality comparing to the plot of the full serie
+
+###Q4: transform the data into a format suitable for Deep Learning ,Split the data
+
+```{r}
+
+# Step 1: Ensure utc_timestamp is character
+austria <- austria %>%
+  mutate(utc_timestamp = as.character(utc_timestamp))
+
+# Ensure all timestamps have hour:minute:second
+austria <- austria %>%
+  mutate(
+    utc_timestamp = if_else(
+      str_detect(utc_timestamp, "^\\d{4}-\\d{2}-\\d{2}$"),
+      paste0(utc_timestamp, " 00:00:00"),
+      utc_timestamp
+    ),
+    utc_timestamp = ymd_hms(utc_timestamp)
+  ) %>%
+  arrange(utc_timestamp)
+
+
+```
+
+```{r}
+library(zoo)
+#Fill Missing Hours and Interpolate
+full_times <- tibble(utc_timestamp = seq(
+  min(austria$utc_timestamp, na.rm = TRUE),
+  max(austria$utc_timestamp, na.rm = TRUE),
+  by = "hour"
+))
+
+austria_full <- full_times %>%
+  left_join(austria, by = "utc_timestamp")
+
+# Interpolate missing consumption values
+austria_full$AT_load_actual_entsoe_transparency <- na.approx(austria_full$AT_load_actual_entsoe_transparency, na.rm = FALSE)
+austria_full <- austria_full %>% drop_na()
+
+```
+
+
+```{r}
+cons<- austria_full$AT_load_actual_entsoe_transparency
+#look back
+max_len <- 24
+```
+
+```{r}
+# get a list of start indexes for our (overlapping) chunks
+start_indexes <- seq(1, length(cons) - (max_len + 1), by = 1)
+
+# create an empty matrix to store our data in
+cons_matrix <- matrix(nrow = length(start_indexes), ncol = max_len + 1)
+
+# fill our matrix with the overlapping slices of our dataset
+for (i in 1:length(start_indexes)){
+  cons_matrix[i,] <- cons[start_indexes[i]:(start_indexes[i] + max_len)]
+}
+
+
+if(anyNA(cons_matrix)){
+  cons_matrix <- na.omit(cons_matrix)
+}
+```
+
+
+```{r}
+#input
+X <- cons_matrix[,1:24]
+
+dim(X)
+
+```
+
+```{r}
+#target variable
+Y <- cons_matrix[,25]
+length(Y)
+```
+#split
+```{r}
+t <- floor(0.8*nrow(X))
+```
+
+```{r}
+x_train <-  X[1:t,]
+x_test <- X[(t+1):nrow(X),]
+y_train <- Y[1:t]
+y_test <- Y[(t+1):nrow(X)]
+```
+#reshaping
+
+#array reshaping for inputs for CNN and RNN models
+```{r}
+X_train <- x_train %>% array_reshape(dim = c(dim(x_train),1))
+dim(X_train)
+```
+
+
+```{r}
+X_test <- x_test %>% array_reshape(dim = c(dim(x_test),1))
+dim(X_test)
+
+
+```
+
+
+#normalazation
+```{r}
+#for target y
+y_min <- min(y_train, na.rm = TRUE)
+y_max <- max(y_train, na.rm = TRUE)
+y_train_norm <- (y_train - y_min) / (y_max - y_min)
+y_test_norm <- (y_test - y_min) / (y_max - y_min)
+```
+ 
+```{r}
+#for input x
+#  Initialize normalized arrays
+X_train_norm <- X_train
+X_test_norm <- X_test
+
+# Preallocate vectors to store min and max per feature from training data
+x_min <- numeric(dim(X_train)[3])
+x_max <- numeric(dim(X_train)[3])
+
+# Compute min and max on training data per feature
+for (i in 1:dim(X_train)[3]) {
+  x_min[i] <- min(X_train[,,i], na.rm = TRUE)
+  x_max[i] <- max(X_train[,,i], na.rm = TRUE)
+  
+  # Normalize training data
+  X_train_norm[,,i] <- (X_train[,,i] - x_min[i]) / (x_max[i] - x_min[i])
+  
+  # Normalize test data using training min and max
+  X_test_norm[,,i] <- (X_test[,,i] - x_min[i]) / (x_max[i] - x_min[i])
+}
+
+```
+
+
+###Q5: MLP model:
+```{r}
+
+model_mlp <- keras_model_sequential() %>%
+  layer_dense(units = 64, activation = "relu", input_shape = c(24)) %>%
+  layer_dense(units = 16, activation = "relu") %>%
+  layer_dense(units = 8, activation = "relu") %>%
+  layer_dense(units = 1, activation = "linear")
+
+```
+#compile
+```{r}
+model_mlp%>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_mlp %>% summary()
+
+```
+#fit
+```{r}
+#reshaping to 2D to fit MLP model
+X_train_mlp <- array_reshape(X_train_norm, c(nrow(X_train_norm), max_len))
+ dim(X_train_mlp)
+X_test_mlp  <- array_reshape(X_test_norm,  c(nrow(X_test_norm),  max_len))
+dim(X_test_mlp)
+```
+
+```{r}
+#fit
+model_mlp %>% fit(x = X_train_mlp,y = y_train_norm,batch_size = 32,epochs = 64,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+) 
+
+```
+
+##predictions
+#train part
+```{r}
+pred11 <- model_mlp %>%
+  predict(X_train_mlp) 
+```
+#test part:
+```{r}
+pred12 <- model_mlp %>%
+  predict(X_test_mlp) 
+
+```
+#the whole serie
+```{r}
+pred13 <- rbind(pred11,pred12)
+```
+
+###Q6: CNN
+
+#define the model
+
+```{r}
+
+model_cnn <- keras_model_sequential() %>% 
+  layer_conv_1d(filters = 20,kernel_size = c(3),activation = "relu",input_shape = c(24,1)) %>% 
+  layer_max_pooling_1d(pool_size = 2) %>% 
+  layer_conv_1d(filters = 10,kernel_size = c(3),activation = "relu") %>% 
+  layer_max_pooling_1d(pool_size = 2) %>% 
+  layer_flatten() %>% 
+  layer_dense(units = 128, activation = "relu") %>% 
+  layer_dense(units = 64, activation = "relu") %>% 
+  layer_dense(units = 1, activation = "linear")
+
+
+```
+#compile
+```{r}
+model_cnn %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_cnn %>% summary()
+
+```
+#fit
+```{r}
+model_cnn %>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+
+##predictions
+#train
+```{r}
+pred21 <- model_cnn %>% predict(x = X_train_norm)
+```
+#test
+```{r}
+pred22 <- model_cnn %>% predict(x = X_test_norm)
+```
+#whole serie
+
+```{r}
+pred23 <- rbind(pred21,pred22)
+```
+
+
+###Q7: RNN
+
+##simple RNN
+```{r}
+model_simple_rnn <- keras_model_sequential() %>% 
+  layer_simple_rnn(units = 8,activation = "tanh",input_shape = c(24,1),return_sequences = T,recurrent_dropout = 0.2) %>% 
+  layer_dropout(rate = 0.2) %>% 
+  layer_simple_rnn(units = 4,activation = "tanh",return_sequences = F) %>% 
+  layer_dense(units = 1,activation = "linear")
+
+
+```
+#compile
+```{r}
+model_simple_rnn %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_simple_rnn %>% summary()
+
+```
+#fit
+```{r}
+model_simple_rnn%>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+
+##predictions:
+#train
+```{r}
+pred31 <- model_simple_rnn %>% predict(x = X_train_norm)
+```
+#test
+```{r}
+
+pred32 <- model_simple_rnn %>% predict(x = X_test_norm)
+```
+#whole serie
+```{r}
+pred33 <- rbind(pred31,pred32)
+```
+
+##GRU
+
+```{r}
+model_gru <- keras_model_sequential() %>% 
+  layer_gru(units = 32,activation = "tanh",return_sequences = F, input_shape = c(24,1)) %>% 
+  layer_dense(units = 32,activation = "relu") %>% 
+  layer_dense(units = 1,activation = "linear")
+```
+#compile
+```{r}
+model_gru %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_gru %>% summary()
+```
+#fit
+```{r}
+model_gru %>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+##predictions:
+#tain
+```{r}
+
+pred41 <- model_gru %>% predict(x = X_train_norm)
+```
+#test
+```{r}
+pred42 <- model_gru %>% predict(x = X_test_norm)
+```
+#whole serie
+```{r}
+
+pred43 <- rbind(pred41,pred42)
+```
+
+##STACKED LSTM
+```{r}
+model_stacked_lstm <- keras_model_sequential() %>% 
+  layer_lstm(units = 64,activation = "tanh",input_shape = c(24,1),return_sequences = T) %>% 
+  layer_lstm(units = 32,activation = "tanh",input_shape = c(24,1),return_sequences = F) %>% 
+  layer_dense(units = 32,activation = "relu") %>% 
+  layer_dense(units = 16,activation = "relu") %>% 
+  layer_dense(units = 1,activation = "linear")
+```
+#compile
+```{r}
+model_stacked_lstm %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_stacked_lstm%>% summary()
+```
+#fit
+```{r}
+model_stacked_lstm %>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+##predictions:
+#train
+```{r}
+pred51 <- model_stacked_lstm %>% predict(x = X_train_norm)
+```
+#test
+```{r}
+pred52 <- model_stacked_lstm %>% predict(x = X_test_norm)
+```
+#whole serie
+```{r}
+pred53 <- rbind(pred51,pred52)
+```
+
+##biderectional RNN
+#model
+```{r}
+model_bi <- keras_model_sequential() %>% 
+  layer_lstm(units = 64,activation = "tanh",input_shape = c(24,1),return_sequences = T) %>%
+  bidirectional(layer_simple_rnn(units = 8,activation = "tanh",return_sequences = F)) %>%
+  layer_dense(units = 32,activation = "relu") %>% 
+  layer_dense(units = 16,activation = "relu") %>% 
+  layer_dense(units = 1,activation = "linear")
+```
+#compile
+```{r}
+model_bi %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_bi %>% summary()
+```
+#fit
+```{r}
+model_bi %>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+##predictions
+#train
+```{r}
+pred61 <- model_bi %>%
+  predict(X_train_norm)
+
+```
+#test
+```{r}
+pred62 <- model_bi %>%
+  predict(X_test_norm)
+```
+#whole serie
+```{r}
+pred63 <- rbind(pred61,pred62)
+```
+
+##LSTM
+#model
+```{r}
+model_Lstm <- keras_model_sequential() %>%
+  layer_lstm(units = 64, activation = "tanh", input_shape = c(24,1)) %>%
+  layer_dense(units = 32, activation = "relu") %>%
+  layer_dense(units = 16, activation = "relu") %>%
+  layer_dense(units = 1, activation = "linear")
+```
+#compile
+```{r}
+model_Lstm %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_Lstm %>% summary()
+
+```
+#fit
+```{r}
+model_Lstm %>% fit(x = X_train_norm,y = y_train_norm,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+##predictions
+#train
+```{r}
+pred71 <- model_Lstm %>%
+  predict(X_train_norm)
+
+```
+#test
+```{r}
+pred72 <- model_Lstm %>%
+  predict(X_test_norm)
+```
+#whole serie
+```{r}
+pred73<- rbind(pred71,pred72)
+```
+
+###Q8: Denormlize the predictions then plot y and predictions:
+
+##MLP
+```{r}
+yhat_orig11 <- pred11* (y_max - y_min) + y_min
+#train
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig11) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+yhat_orig12 <- pred12* (y_max - y_min) + y_min
+#test
+tibble(t = 1:length(y_test),
+       y = y_test, 
+       yhat = yhat_orig12) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+#whole serie
+
+yhat_orig13<- pred13 * (y_max - y_min) + y_min
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig13) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+##CNN
+```{r}
+#train
+yhat_orig21 <- pred21* (y_max - y_min) + y_min
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig21) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#test
+yhat_orig22 <- pred22 * (y_max - y_min) + y_min
+tibble(t = 1:length(y_test),
+       y = y_test, 
+       yhat = yhat_orig22) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#whole serie
+yhat_orig23<- pred23 * (y_max - y_min) + y_min
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig23) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+##RNN
+#simple RNN
+```{r}
+#train
+# Denormalize
+yhat_orig31 <- pred31* (y_max - y_min) + y_min
+tibble(t = 1:length(y_train),
+       y = y_train,
+       yhat = yhat_orig31) %>%
+  ggplot() +
+  geom_line(aes(x = t, y = y), color = "blue") +
+  geom_line(aes(x = t, y = yhat), color = "green") +
+  theme_bw()
+#test
+yhat_orig32 <- pred32 * (y_max - y_min) + y_min
+
+
+tibble(t = 1:length(y_test ),
+       y = y_test , 
+       yhat = yhat_orig32) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+# whole serie
+yhat_orig33 <- pred33 * (y_max - y_min) + y_min
+
+
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig33) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+#GRU
+```{r}
+#train
+yhat_orig41 <- pred41* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig41 ) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#test
+yhat_orig42 <- pred42* (y_max - y_min) + y_min
+
+
+tibble(t = 1:length(y_test),
+       y = y_test , 
+       yhat =yhat_orig42) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#whole serie
+yhat_orig43 <- pred43* (y_max - y_min) + y_min
+
+
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig43) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+```
+#stacked RNN (LSTM)
+```{r}
+#train
+yhat_orig51 <- pred51* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig51) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#test
+yhat_orig52 <- pred52* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_test),
+       y = y_test, 
+       yhat = yhat_orig52) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#whole serie
+yhat_orig53<- pred53* (y_max - y_min) + y_min
+
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig53) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+```
+#biderectional RNN
+```{r}
+#train
+yhat_orig61 <- pred61* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig61) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#test
+yhat_orig62 <- pred62* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_test),
+       y = y_test, 
+       yhat = yhat_orig62) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#whole serie
+yhat_orig63 <- pred63* (y_max - y_min) + y_min
+
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig63) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+#LSTM
+```{r}
+#train
+yhat_orig71 <- pred71* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_train),
+       y = y_train, 
+       yhat = yhat_orig71) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#test
+yhat_orig72 <- pred72* (y_max - y_min) + y_min
+
+tibble(t = 1:length(y_test),
+       y = y_test, 
+       yhat = yhat_orig72) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+#whole serie
+yhat_orig73 <- pred73* (y_max - y_min) + y_min
+
+tibble(t = 1:length(Y),
+       y = Y, 
+       yhat = yhat_orig73) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+
+###Q9: Performance calculating MSE,RMSE and R_square:
+#MLP
+```{r}
+mse_train1 <- mean((y_train - yhat_orig11 )^2)
+mse_test1 <- mean((y_test - yhat_orig12 )^2)
+mse_train1
+mse_test1
+#RMSE
+sqrt(21960.44)   
+sqrt(13528.29)
+#R square
+r_squared1 <- 1 - sum((Y - yhat_orig13)^2) / sum((Y- mean(Y))^2)
+r_squared1
+
+```
+#CNN
+```{r}
+mse_train2 <- mean((y_train - yhat_orig21)^2)
+mse_train2
+
+mse_test2 <- mean((y_test - yhat_orig22)^2)
+mse_test2
+#RMSE
+sqrt(82499.71)   
+sqrt(66189.64)
+#R square
+r_squared2 <- 1 - sum((Y - yhat_orig23)^2) / sum((Y - mean(Y))^2)
+r_squared2
+
+```
+##RNN
+#simple RNN
+```{r}
+mse_train3 <- mean((y_train - yhat_orig31)^2)
+mse_test3 <- mean((y_test - yhat_orig32)^2)
+mse_train3
+mse_test3
+#RMSE
+sqrt(66189.64)   
+sqrt(55447.21)
+#R square
+r_squared3 <- 1 - sum((Y - yhat_orig33)^2) / sum((Y - mean(Y))^2)
+r_squared3
+
+```
+#GRU
+```{r}
+mse_train4 <- mean((y_train - yhat_orig41)^2)
+mse_test4 <- mean((y_test - yhat_orig42)^2)
+mse_train4
+mse_test4
+#RMSE
+sqrt(21366.97)   
+sqrt(12483.95)
+#R square
+r_squared4 <- 1 - sum((Y - yhat_orig43)^2) / sum((Y - mean(Y))^2)
+r_squared4
+```
+#stacked RNN (LSTM)
+```{r}
+mse_train5 <- mean((y_train - yhat_orig51)^2)
+mse_test5 <- mean((y_test - yhat_orig52)^2)
+mse_train5
+mse_test5
+#RMSE
+sqrt(20320.88)   
+sqrt(11500.86)
+#R square
+r_squared5 <- 1 - sum((Y - yhat_orig53)^2) / sum((Y - mean(Y))^2)
+r_squared5
+```
+#biderectional RNN
+```{r}
+mse_train6 <- mean((y_train - yhat_orig61)^2)
+mse_test6 <- mean((y_test - yhat_orig62)^2)
+mse_train6
+mse_test6
+#RMSE
+sqrt(20257.66)   
+sqrt(10845.04)  
+#R square
+r_squared6 <- 1 - sum((Y - yhat_orig63)^2) / sum((Y - mean(Y))^2)
+r_squared6
+
+```
+#LSTM
+```{r}
+mse_train7 <- mean((y_train - yhat_orig71)^2)
+mse_test7 <- mean((y_test - yhat_orig72)^2)
+mse_train7
+mse_test7
+#RMSE
+sqrt(27258.07)   
+sqrt(17323.99)
+#R square
+r_squared7 <- 1 - sum((Y - yhat_orig73)^2) / sum((Y - mean(Y))^2)
+r_squared7
+```
+
+###Q10: comparision according to the RMSE and R_square clculated
+#biderectional RNN 1
+prediction error is about 104-142 units
+model explains almost 99.06305% of the variance in the real energy consumption values.
+#stacked LSTM 2
+ prediction error is about 107-142 units
+ model explains almost 99.05378% of the variance in the real energy consumption values.
+#GRU 3
+ prediction error is about 111-146 units.
+ model explains almost 99.00108% of the variance in the real energy consumption values.
+#MLP 4
+prediction error is about 116-148 units
+model explains almost 98.96622% of the variance in the real energy consumption values.
+#LSTM 5
+prediction error is about 131-165units
+model explains almost  98.71141% of the variance in the real energy consumption values.
+#simple RNN 6
+prediction error is about 235–257 units
+model explains almost 96.59674% of the variance in the real energy consumption values.
+#CNN 7
+prediction error is about 2–287 units
+model explains almost 95.95965% of the variance in the real energy consumption values.
+
+##NOTE(for all the models): Because of the visible outliers around index 10,000 in training set the Error in training set is more then the error in testing set.
+
+***According to the plots , mse ,rmse and R_square  ,Bidirectional RNN (LSTM) model  performs best because he has the lowest error
+
+###Q11: trying different value of “look back”
+
+#overlapping
+#look back
+```{r}
+max_len2 <- 48
+```
+
+```{r}
+# get a list of start indexes for our (overlapping) chunks
+start_indexes2 <- seq(1, length(cons) - (max_len2 + 1), by = 1)
+
+# create an empty matrix to store our data in
+cons_matrix2 <- matrix(nrow = length(start_indexes2), ncol = max_len2 + 1)
+
+# fill our matrix with the overlapping slices of our dataset
+for (i in 1:length(start_indexes2)){
+  cons_matrix2[i,] <- cons[start_indexes2[i]:(start_indexes2[i] + max_len2)]
+}
+
+
+if(anyNA(cons_matrix2)){
+  cons_matrix2 <- na.omit(cons_matrix2)
+}
+```
+
+
+```{r}
+#input
+X2 <- cons_matrix2[,1:48]
+
+dim(X2)
+
+```
+
+```{r}
+#target variable
+Y2 <- cons_matrix2[,49]
+length(Y2)
+```
+#split
+```{r}
+t2 <- floor(0.8*nrow(X2))
+```
+
+```{r}
+x_train2 <-  X2[1:t2,]
+x_test2 <- X2[(t2+1):nrow(X2),]
+y_train2 <- Y2[1:t2]
+y_test2 <- Y2[(t2+1):nrow(X2)]
+```
+#reshaping
+
+#array reshaping for inputs for CNN and RNN models
+```{r}
+X_train2 <- x_train2 %>% array_reshape(dim = c(dim(x_train2),1))
+dim(X_train2)
+```
+
+
+```{r}
+X_test2 <- x_test2 %>% array_reshape(dim = c(dim(x_test2),1))
+dim(X_test2)
+
+
+```
+
+
+#normalazation
+```{r}
+#for target y
+y_min2 <- min(y_train2, na.rm = TRUE)
+y_max2 <- max(y_train2, na.rm = TRUE)
+y_train_norm2 <- (y_train2 - y_min2) / (y_max2 - y_min2)
+y_test_norm2 <- (y_test2 - y_min2) / (y_max2 - y_min2)
+```
+ 
+```{r}
+#for input x
+#  Initialize normalized arrays
+X_train_norm2 <- X_train2
+X_test_norm2 <- X_test2
+
+# Preallocate vectors to store min and max per feature from training data
+x_min2 <- numeric(dim(X_train2)[3])
+x_max2 <- numeric(dim(X_train2)[3])
+
+# Compute min and max on training data per feature
+for (i in 1:dim(X_train2)[3]) {
+  x_min2[i] <- min(X_train2[,,i], na.rm = TRUE)
+  x_max2[i] <- max(X_train2[,,i], na.rm = TRUE)
+  
+  # Normalize training data
+  X_train_norm2[,,i] <- (X_train2[,,i] - x_min2[i]) / (x_max2[i] - x_min2[i])
+  
+  # Normalize test data using training min and max
+  X_test_norm2[,,i] <- (X_test2[,,i] - x_min2[i]) / (x_max2[i] - x_min2[i])
+}
+
+```
+##Bidirectional RNN (LSTM)
+#model
+```{r}
+model_bi2 <- keras_model_sequential() %>% 
+  layer_lstm(units = 64,activation = "tanh",input_shape = c(48,1),return_sequences = T) %>%
+  bidirectional(layer_simple_rnn(units = 8,activation = "tanh",return_sequences = F)) %>%
+  layer_dense(units = 32,activation = "relu") %>% 
+  layer_dense(units = 16,activation = "relu") %>% 
+  layer_dense(units = 1,activation = "linear")
+```
+#compile
+```{r}
+model_bi2 %>% compile(optimizer = "adam",loss = "mean_squared_error",metrics = "MSE")
+model_bi2 %>% summary()
+```
+#fit
+```{r}
+model_bi2 %>% fit(x = X_train_norm2,y = y_train_norm2,batch_size = 32,epochs = 30,validation_split = 0.2,callbacks = list(callback_early_stopping(patience = 5, restore_best_weights = TRUE)),
+  verbose = 1
+)
+```
+##predictions
+#train
+```{r}
+pred1 <- model_bi2 %>%
+  predict(X_train_norm2)
+
+```
+#test
+```{r}
+pred2 <- model_bi2 %>%
+  predict(X_test_norm2)
+```
+#whole serie
+```{r}
+pred3 <- rbind(pred1,pred2)
+```
+#denormlize predictions then plot y and y hat
+
+```{r}
+
+#train
+yhat_orig1 <- pred1* (y_max2 - y_min2) + y_min2
+
+tibble(t = 1:length(y_train2),
+       y = y_train2, 
+       yhat = yhat_orig1) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+
+#test
+yhat_orig2 <- pred2* (y_max2 - y_min2) + y_min2
+
+tibble(t = 1:length(y_test2),
+       y = y_test2, 
+       yhat = yhat_orig2) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+#whole serie
+
+yhat_orig3<- pred3 * (y_max2 - y_min2) + y_min2
+tibble(t = 1:length(Y2),
+       y = Y2, 
+       yhat = yhat_orig3) %>% 
+  ggplot() +
+  geom_line(aes(x = t, y = y), col = "blue") +
+  geom_line(aes(x = t, y = yhat), col = "green") +
+  theme_bw()
+
+```
+#performance of the model:
+```{r}
+mse_train11 <- mean((y_train2 - yhat_orig1 )^2)
+mse_test12 <- mean((y_test2 - yhat_orig2 )^2)
+mse_train11
+mse_test12
+#RMSE
+sqrt(22111.13)   
+sqrt(12431.69)
+#R square
+r_squared11 <- 1 - sum((Y2 - yhat_orig3)^2) / sum((Y2- mean(Y2))^2)
+r_squared11
+
+```
+
+
+The prediction error (between 111 and 148 units) is more then the one in the first bidirectional  model with look back 24 . that means the model is more complex because of the increasing of lookback size  adding noise rather than useful information
+
+Model explains almost 98.94644% of the variance in the real energy consumption values.
+
+###conclusion:
+
+Using Bidirectional RNN models to predict Europe’s energy consumption can help make forecasts more accurate. These better forecasts support the shift to cleaner energy sources by helping balance supply and demand, integrate renewable, and plan energy resources more effectively.
+
+
+
